@@ -16,7 +16,8 @@ import android.widget.*;
 import java.util.*;
 
 // Foreground service owning MediaProjection (0.06 crash fix) +
-// Messenger-style chat-head bubble: Chat / Scenes / Audio / Preview / Settings.
+// Messenger-style chat-head bubble: Chat / Scenes / Audio / Hotkeys /
+// Preview / Settings. (0.26: Hotkeys between Audio and Preview.)
 public class BubbleService extends Service {
     public static final String ACTION_PROJECTION="ocb.PROJECTION";
     public static final String ACTION_SHOW_BUBBLE="ocb.SHOW_BUBBLE";
@@ -29,6 +30,7 @@ public class BubbleService extends Service {
     WindowManager wm; View bubble, panel, panelRoot, preview;
     WindowManager.LayoutParams bubbleLp, panelLp, previewLp;
     boolean locked=false; int currentTab=0;
+    int noiseCountdownGen=0; // 0.26 noise-profile countdown ticker
     long lastChatVersion=-1; ChatStore.Listener chatListener; Runnable previewHide;
     VirtualDisplay virtualDisplay; ImageReader screenReader;
     Handler bgHandler; HandlerThread bgThread;
@@ -485,11 +487,11 @@ public class BubbleService extends Service {
         root.setPadding(dp(14),dp(12),dp(14),dp(12));
         LinearLayout heads=new LinearLayout(this); heads.setOrientation(LinearLayout.HORIZONTAL);
         heads.setGravity(Gravity.CENTER);
-        String[] labels={"💬 Chat","🎬 Scenes","🎚 Audio","👁 Preview","⚙ Settings"};
-        for(int i=0;i<5;i++){
+        String[] labels={"💬 Chat","🎬 Scenes","🎚 Audio","⌨ Hotkeys","👁 Preview","⚙ Settings"};
+        for(int i=0;i<6;i++){
             final int t=i;
             Button b=btn(labels[i],v->showPanel(t));
-            b.setTextSize(12); b.setSingleLine(true);
+            b.setTextSize(11); b.setSingleLine(true);
             b.setPadding(dp(2),dp(8),dp(2),dp(8));
             if(i==tab) b.setBackground(roundBg(Color.rgb(214,101,0),16));
             LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,dp(52),1);
@@ -513,6 +515,12 @@ public class BubbleService extends Service {
         }else if(tab==2){
             audioBody(body);
         }else if(tab==3){
+            // 0.26 (Cat): PNGtuber hotkeys tab, blank for now.
+            body.addView(tv("Hotkeys",18,Color.rgb(255,121,0),true));
+            TextView soon=tv("Coming soon",16,Color.WHITE,false);
+            LinearLayout.LayoutParams soonP=new LinearLayout.LayoutParams(-1,-2);
+            soonP.topMargin=dp(12); body.addView(soon,soonP);
+        }else if(tab==4){
             body.addView(tv("Preview — double-tap for screenshot",16,Color.rgb(255,121,0),true));
             ImageView iv=new ImageView(this);
             iv.setBackgroundColor(Color.rgb(90,90,96));
@@ -535,7 +543,86 @@ public class BubbleService extends Service {
             });
             iv.setOnTouchListener((v,e)->{ gd.onTouchEvent(e); return true; });
         }else{
-            body.addView(tv("Settings",18,Color.rgb(255,121,0),true));
+            // Settings scrolls (0.26: noise section made it tall).
+            ScrollView ssv=new ScrollView(this);
+            LinearLayout sb=col(); ssv.addView(sb);
+            int sScreenH=getResources().getDisplayMetrics().heightPixels;
+            int sBodyH=Math.min(dp(540),Math.max(dp(260),sScreenH-dp(210)));
+            body.addView(ssv,new LinearLayout.LayoutParams(-1,sBodyH));
+            sb.addView(tv("Settings",18,Color.rgb(255,121,0),true));
+            // ---- 0.26 noise suppression (Cat) ----
+            // Toggle + amount bar + Get Noise Profile (10s capture,
+            // countdown on screen, re-tap re-records). Profile is
+            // memory-only: resets every time the app closes.
+            final SharedPreferences nprefs=
+                getSharedPreferences("broadcaster",MODE_PRIVATE);
+            NoiseSuppressor.enabled=nprefs.getBoolean("noiseSuppressOn",
+                NoiseSuppressor.enabled);
+            NoiseSuppressor.amount=nprefs.getInt("noiseAmount",
+                NoiseSuppressor.amount);
+            CheckBox nsToggle=new CheckBox(this);
+            nsToggle.setText("Noise suppression");
+            nsToggle.setTextColor(Color.WHITE); nsToggle.setTextSize(16);
+            nsToggle.setChecked(NoiseSuppressor.enabled);
+            nsToggle.setOnCheckedChangeListener((v,on)->{
+                NoiseSuppressor.enabled=on;
+                nprefs.edit().putBoolean("noiseSuppressOn",on).apply();
+                if(Engine.activity!=null&&Engine.activity.recorder!=null)
+                    Engine.activity.recorder.setNoiseSuppressionEnabled(on);
+            });
+            LinearLayout.LayoutParams nsP=new LinearLayout.LayoutParams(-1,-2);
+            nsP.topMargin=dp(10); sb.addView(nsToggle,nsP);
+            final TextView amtLabel=tv(
+                "Noise removal amount: "+NoiseSuppressor.amount+"%",
+                15,Color.WHITE,false);
+            LinearLayout.LayoutParams amtP=new LinearLayout.LayoutParams(-1,-2);
+            amtP.topMargin=dp(8); sb.addView(amtLabel,amtP);
+            SeekBar amtBar=new SeekBar(this);
+            amtBar.setMax(100); amtBar.setProgress(NoiseSuppressor.amount);
+            amtBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener(){
+                public void onProgressChanged(SeekBar bar,int v,boolean fromUser){
+                    if(!fromUser) return;
+                    NoiseSuppressor.amount=v;
+                    amtLabel.setText("Noise removal amount: "+v+"%");
+                    nprefs.edit().putInt("noiseAmount",v).apply();
+                }
+                public void onStartTrackingTouch(SeekBar bar){}
+                public void onStopTrackingTouch(SeekBar bar){}
+            });
+            sb.addView(amtBar);
+            final TextView countdown=tv("",28,Color.rgb(255,121,0),true);
+            countdown.setGravity(Gravity.CENTER);
+            sb.addView(countdown);
+            final TextView nsStatus=tv(NoiseSuppressor.status,14,Color.LTGRAY,false);
+            sb.addView(nsStatus);
+            Button getProfile=btn(NoiseSuppressor.capturing
+                ?"Recording noise profile…":"Get Noise Profile",v->{
+                NoiseSuppressor.startCapture();
+                if(panel!=null) showPanel(5); // restart countdown ticker
+            });
+            LinearLayout.LayoutParams gpP=new LinearLayout.LayoutParams(-1,dp(52));
+            gpP.topMargin=dp(8); sb.addView(getProfile,gpP);
+            if(NoiseSuppressor.capturing){
+                final int gen=++noiseCountdownGen;
+                Runnable tick=new Runnable(){
+                    public void run(){
+                        if(gen!=noiseCountdownGen||panel==null||currentTab!=5)
+                            return;
+                        NoiseSuppressor.finishIfDue();
+                        if(NoiseSuppressor.capturing){
+                            countdown.setText("Stay quiet — "
+                                +NoiseSuppressor.captureSecondsLeft()+"s");
+                            nsStatus.setText(NoiseSuppressor.status);
+                            ui.postDelayed(this,200);
+                        }else if(panel!=null){
+                            showPanel(5); // show Ready / failure status
+                        }
+                    }
+                };
+                countdown.setText("Stay quiet — "
+                    +NoiseSuppressor.captureSecondsLeft()+"s");
+                ui.postDelayed(tick,200);
+            }
             // Window size + / - : scales the WHOLE window (width,
             // height and content) proportionally, persisted, live.
             LinearLayout sizeRow=new LinearLayout(this);
@@ -558,14 +645,14 @@ public class BubbleService extends Service {
             LinearLayout.LayoutParams bwp=new LinearLayout.LayoutParams(dp(64),dp(52));
             bwp.leftMargin=dp(8); sizeRow.addView(bigger,bwp);
             LinearLayout.LayoutParams srp2=new LinearLayout.LayoutParams(-1,-2);
-            srp2.topMargin=dp(8); body.addView(sizeRow,srp2);
+            srp2.topMargin=dp(8); sb.addView(sizeRow,srp2);
             // Locked-mode opacity slider (locked only; unlocked stays
             // 100%). Dragging previews the alpha live, releasing
             // restores full opacity while unlocked.
             final TextView opLabel=tv("Locked opacity: "+lockedOpacityPercent()+"%",
                 15,Color.WHITE,false);
             LinearLayout.LayoutParams olp=new LinearLayout.LayoutParams(-1,-2);
-            olp.topMargin=dp(10); body.addView(opLabel,olp);
+            olp.topMargin=dp(10); sb.addView(opLabel,olp);
             SeekBar opBar=new SeekBar(this);
             opBar.setMax(90); // 10..100
             opBar.setProgress(lockedOpacityPercent()-10);
@@ -582,29 +669,29 @@ public class BubbleService extends Service {
                     if(panel!=null) panel.setAlpha(locked?lockedOpacityPercent()/100f:1f);
                 }
             });
-            body.addView(opBar);
-            body.addView(tv("Scene: "+Engine.currentSceneName
+            sb.addView(opBar);
+            sb.addView(tv("Scene: "+Engine.currentSceneName
                 +(Engine.recording?"\n● Recording":"")+(Engine.streaming?"\n● Streaming":"")
                 +(Engine.micMuted?"\nMic muted":""),15,Color.WHITE,false));
             Button mute=btn(Engine.micMuted?"Unmute Mic":"Mute Mic",v->{
-                Engine.micMuted=!Engine.micMuted; showPanel(4);
+                Engine.micMuted=!Engine.micMuted; showPanel(5);
             });
             LinearLayout.LayoutParams mp=new LinearLayout.LayoutParams(-1,dp(52)); mp.topMargin=dp(10);
-            body.addView(mute,mp);
+            sb.addView(mute,mp);
             Button target=btn("Record target",v->{
                 hidePanel();
                 try{ if(Engine.activity!=null) Engine.activity.requestRecordTarget(); }
                 catch(Throwable e){ android.util.Log.e("OCBBubble","record target failed",e); }
             });
             LinearLayout.LayoutParams tp=new LinearLayout.LayoutParams(-1,dp(52)); tp.topMargin=dp(8);
-            body.addView(target,tp);
+            sb.addView(target,tp);
             if(Engine.streaming){
                 Button endS=btn("End Stream",v->{ hidePanel();
                     try{ if(Engine.activity!=null) Engine.activity.endStreamFromBubble(); }
                     catch(Throwable e){ android.util.Log.e("OCBBubble","end stream failed",e); } });
                 endS.setBackground(roundBg(Color.rgb(200,40,40),16));
                 LinearLayout.LayoutParams sp=new LinearLayout.LayoutParams(-1,dp(52)); sp.topMargin=dp(8);
-                body.addView(endS,sp);
+                sb.addView(endS,sp);
             }
             if(!Engine.recording){
                 // Start Recording from the bubble, incl. while streaming
@@ -613,10 +700,10 @@ public class BubbleService extends Service {
                     try{ if(Engine.activity!=null)
                         Engine.activity.startRecordingFromBubble(); }
                     catch(Throwable e){ android.util.Log.e("OCBBubble","start recording failed",e); }
-                    ui.postDelayed(()->{ if(panel!=null) showPanel(4); },700);
+                    ui.postDelayed(()->{ if(panel!=null) showPanel(5); },700);
                 });
                 LinearLayout.LayoutParams srp=new LinearLayout.LayoutParams(-1,dp(56));
-                srp.topMargin=dp(8); body.addView(startRec,srp);
+                srp.topMargin=dp(8); sb.addView(startRec,srp);
             }else{
                 Button end=btn("End Recording",v->{
                     // While streaming this ends only the recording and
@@ -628,11 +715,11 @@ public class BubbleService extends Service {
                         Engine.activity.endRecordingFromBubble(); }
                     catch(Throwable e){ android.util.Log.e("OCBBubble","end recording failed",e); }
                     if(wasStreaming)
-                        ui.postDelayed(()->{ if(panel!=null) showPanel(4); },900);
+                        ui.postDelayed(()->{ if(panel!=null) showPanel(5); },900);
                 });
                 end.setBackground(roundBg(Color.rgb(200,40,40),16));
                 LinearLayout.LayoutParams ep=new LinearLayout.LayoutParams(-1,dp(56)); ep.topMargin=dp(8);
-                body.addView(end,ep);
+                sb.addView(end,ep);
             }
         }
         Button close=btn("Close",v->hidePanel());

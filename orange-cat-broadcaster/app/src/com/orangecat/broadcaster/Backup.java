@@ -186,7 +186,7 @@ public class Backup {
         m.put("format","orange-cat-broadcaster-backup");
         m.put("formatVersion",1);
         m.put("app","Orange Cat Broadcaster");
-        m.put("appVersion","0.23Stable");
+        m.put("appVersion","0.24");
         m.put("createdAt",System.currentTimeMillis());
         m.put("createdAtText",new SimpleDateFormat("yyyy-MM-dd HH:mm:ss",Locale.US).format(new Date()));
         m.put("scenes",scenes);

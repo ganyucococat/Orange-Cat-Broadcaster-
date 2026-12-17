@@ -53,6 +53,11 @@ public class MainActivity extends Activity {
         // runtime
         View view; MediaPlayer player; Bitmap bmp; WebView web;
         Model model; Bitmap stillBmp; Bitmap videoFrame, webBmp; long videoFrameAt, webBmpAt; boolean ogMerged;
+        // 0.27 lag fix: pre-scaled bitmaps for the 1080p composite
+        // (software canvas scaling full-res images every frame was a
+        // major cost), and TextureView frame-grab state.
+        final HashMap<Bitmap,Bitmap> scaledCache=new HashMap<>();
+        int scaledW=-1,scaledH=-1; long videoGrabMs=0; boolean videoGrabBusy=false; int videoGen=0;
         int exprIdx=-1, lastExprIdx=-2; long exprSince, holdUntil, bounceStart, popStart;
         boolean wasMouth;
         static JSONObject defaultPngSettings(){
@@ -65,7 +70,6 @@ public class MainActivity extends Activity {
                 o.put("sensitivity",45); o.put("autoMode","pitch"); // pitch|timer
                 o.put("timerSec",10); o.put("modelChangeSec",5);
                 o.put("minEmoteSec",3); o.put("silentSec",10);
-                o.put("activeEmotes",new JSONArray());
                 o.put("hotkeyMode","timer"); o.put("hotkeySec",3);
                 o.put("hotkeys",new JSONArray());
             }catch(Exception e){}
@@ -119,6 +123,10 @@ public class MainActivity extends Activity {
         super.onCreate(b);
         prefs = getSharedPreferences("broadcaster", MODE_PRIVATE);
         Engine.micGain=prefs.getFloat("micGain",1f);
+        // 0.26 noise suppression: toggle/amount persist; the captured
+        // noise profile itself is memory-only and resets on app close.
+        NoiseSuppressor.enabled=prefs.getBoolean("noiseSuppressOn",false);
+        NoiseSuppressor.amount=prefs.getInt("noiseAmount",50);
         Engine.micSelection=prefs.getString("micSelection","auto");
         applyOrientation();
         Engine.activity=this; refreshActiveScenes();
@@ -494,7 +502,7 @@ public class MainActivity extends Activity {
             LinearLayout.LayoutParams p=lp(dp(420),dp(60),0); p.topMargin=dp(14); p.gravity=Gravity.CENTER_HORIZONTAL;
             m.addView(b,p);
         }
-        TextView note=tv("0.23Stable — Twitch + YouTube, multi-chat, Chat Box, Preview, Backup",13,LGREY,false);
+        TextView note=tv("0.28Stable — Twitch + YouTube, multi-chat, Chat Box, Preview, Backup",13,LGREY,false);
         note.setGravity(Gravity.CENTER); note.setPadding(0,dp(18),0,0); m.addView(note);
         root.addView(m,new FrameLayout.LayoutParams(-1,-1));
     }
@@ -582,6 +590,7 @@ public class MainActivity extends Activity {
         if(ch!=null){ Iterator<String> it2=ch.keys();
             while(it2.hasNext()){ String k=it2.next(); try{ l.chat.put(k,ch.get(k)); }catch(Exception e){} } }
         JSONObject p=o.optJSONObject("png");
+        if(p!=null&&!p.has("activeEmotes")) l.png.remove("activeEmotes");
         if(p!=null){ // merge over defaults
             Iterator<String> it=p.keys();
             while(it.hasNext()){ String k=it.next(); try{ l.png.put(k,p.get(k)); }catch(Exception e){} }
@@ -984,14 +993,34 @@ public class MainActivity extends Activity {
             sizeFromAspect(l,.4f); addLayer(l); return;
         }
         if(req==REQ_REPLACE&&replaceTarget!=null){
-            replaceTarget.uri=uri.toString(); replaceTarget.name=nameOf(uri);
-            replaceTarget.bmp=decode(uri);
-            if(replaceTarget.bmp!=null){
-                replaceTarget.aspect=(float)replaceTarget.bmp.getHeight()/replaceTarget.bmp.getWidth();
-                sizeFromAspect(replaceTarget,replaceTarget.w);
+            Layer t=replaceTarget; replaceTarget=null;
+            pushUndo(); // replace is undoable (snapshot holds old uri)
+            // Stop old media first, else old video/music audio keeps
+            // playing under the new file (rebuildCanvas reuses players).
+            if((t.type.equals("music")||t.type.equals("video"))&&t.player!=null){
+                try{ t.player.stop(); t.player.release(); }catch(Exception e){}
             }
-            replaceTarget=null; markDirty();
-            rebuildCanvas(); refreshLayers(); refreshProps(); return;
+            t.player=null; t.view=null; t.videoFrame=null; t.videoFrameAt=0; t.scaledCache.clear();
+            t.uri=uri.toString(); t.name=nameOf(uri);
+            if(t.type.equals("video")){
+                t.aspect=mediaAspect(uri);
+                sizeFromAspect(t,t.w); // keep width/position, height follows new aspect
+            }else if(t.type.equals("music")){
+                // no visual: position/loop/mute/volume all kept as-is;
+                // rebuildCanvas starts the new track (unless muted)
+            }else{
+                t.bmp=decode(uri);
+                if(t.bmp!=null){
+                    t.aspect=(float)t.bmp.getHeight()/t.bmp.getWidth();
+                    sizeFromAspect(t,t.w);
+                }
+            }
+            markDirty();
+            rebuildCanvas(); refreshLayers(); refreshProps();
+            // 0.25: replaced file must enter the recording mix too.
+            if(recorder!=null&&(Engine.recording||Engine.streaming))
+                recorder.updateMediaSpecs(mediaSpecs());
+            return;
         }
         Layer l=new Layer(); l.type=pendingType; l.uri=uri.toString(); l.name=nameOf(uri);
         if(l.type.equals("video")){ l.aspect=mediaAspect(uri); sizeFromAspect(l,.6f); }
@@ -1005,7 +1034,6 @@ public class MainActivity extends Activity {
     // ---------- canvas ----------
     void releaseLayerRuntime(){
         for(Layer l:layers){
-            if(l.view instanceof VideoView) ((VideoView)l.view).stopPlayback();
             if(l.player!=null&&!preservePlayers.containsValue(l.player)){
                 try{ l.player.stop(); l.player.release(); }catch(Exception e){} }
             l.player=null;
@@ -1034,10 +1062,53 @@ public class MainActivity extends Activity {
             }
             switch(l.type){
                 case "video": {
-                    VideoView vv=new VideoView(this);
-                    vv.setVideoURI(Uri.parse(l.uri));
-                    vv.setOnPreparedListener(mp->{ l.player=mp; applyAvProps(l); vv.start(); });
-                    v=vv; break; }
+                    // 0.27 lag fix: TextureView instead of VideoView so
+                    // the recording composite can grab the actual
+                    // playing frame (getBitmap) instead of seek-decoding
+                    // with MediaMetadataRetriever every 500ms (2fps
+                    // video in the recording + huge CPU contention
+                    // making preview playback super laggy). The player
+                    // is preserved across canvas rebuilds (no restart).
+                    TextureView tvv=new TextureView(this);
+                    tvv.setOpaque(true);
+                    final int gen=++l.videoGen; // stale surface callbacks must not null the new surface
+                    tvv.setSurfaceTextureListener(new TextureView.SurfaceTextureListener(){
+                        public void onSurfaceTextureAvailable(SurfaceTexture st,int w,int h){
+                            try{ if(gen==l.videoGen&&l.player!=null)
+                                l.player.setSurface(new Surface(st)); }catch(Exception ignored){}
+                        }
+                        public void onSurfaceTextureSizeChanged(SurfaceTexture st,int w,int h){}
+                        public boolean onSurfaceTextureDestroyed(SurfaceTexture st){
+                            try{ if(gen==l.videoGen&&l.player!=null)
+                                l.player.setSurface(null); }
+                            catch(Exception ignored){}
+                            return true;
+                        }
+                        public void onSurfaceTextureUpdated(SurfaceTexture st){}
+                    });
+                    if(l.player==null){
+                        try{
+                            MediaPlayer mp=new MediaPlayer();
+                            l.player=mp;
+                            mp.setDataSource(this,Uri.parse(l.uri));
+                            mp.setOnPreparedListener(m->{
+                                applyAvProps(l);
+                                try{ if(tvv.isAvailable())
+                                    m.setSurface(new Surface(tvv.getSurfaceTexture())); }
+                                catch(Exception ignored){}
+                                try{ m.start(); }catch(Exception ignored){}
+                            });
+                            mp.setOnErrorListener((m,what,extra)->true);
+                            mp.prepareAsync();
+                        }catch(Exception e){ toast("Could not play video"); }
+                    }else{
+                        applyAvProps(l);
+                        try{ if(tvv.isAvailable())
+                            l.player.setSurface(new Surface(tvv.getSurfaceTexture()));
+                            if(!l.player.isPlaying()) l.player.start();
+                        }catch(Exception ignored){}
+                    }
+                    v=tvv; break; }
                 case "music": {
                     TextView t=tv("🎵\n"+l.name,16,Color.WHITE,true);
                     t.setGravity(Gravity.CENTER); t.setBackground(roundStroke(PANEL,ORANGE,16));
@@ -1068,7 +1139,10 @@ public class MainActivity extends Activity {
                 case "png": {
                     if(l.model==null && l.modelName!=null && !l.modelName.isEmpty()){
                         l.model=loadModels(DCIM_BC_MODELS).get(l.modelName);
-                        if(l.model!=null) mergeOgActiveEmotes(l);
+                        // Saved scene mix wins; only a layer that never
+                        // had one starts from the model default.
+                        if(l.model!=null&&!l.png.has("activeEmotes"))
+                            applyModelDefaultActive(l,false);
                     }
                     if(l.stillBmp==null && l.uri!=null && !l.uri.isEmpty())
                         l.stillBmp=decode(Uri.parse(l.uri));
@@ -1474,13 +1548,19 @@ public class MainActivity extends Activity {
         switch(l.type){
             case "video": case "music": {
                 LinearLayout r=row();
-                r.addView(check("Loop",l.loop,on->{ l.loop=on; applyAvProps(l); markDirty(); }));
+                r.addView(check("Loop",l.loop,on->{ l.loop=on; applyAvProps(l); markDirty();
+                    if(recorder!=null) recorder.setMediaLoop(l.uri,on); }));
                 r.addView(check("Mute",l.mute,on->{ audioLayerMute(l,on); }));
                 propsInner.addView(r);
                 propsInner.addView(tv("Volume",14,LGREY,false));
                 SeekBar vol=new SeekBar(this); vol.setMax(100); vol.setProgress((int)(l.volume*100));
-                vol.setOnSeekBarChangeListener(seek(v->{ l.volume=v/100f; applyAvProps(l); markDirty(); }));
+                vol.setOnSeekBarChangeListener(seek(v->{ l.volume=v/100f; applyAvProps(l); markDirty();
+                    if(recorder!=null) recorder.setMediaMuteVolume(l.uri,l.mute,l.volume); }));
                 propsInner.addView(vol);
+                Button repAv=smallBtn(l.type.equals("video")?"Replace video":"Replace music",
+                    v->{ replaceTarget=l; pick(l.type); });
+                LinearLayout.LayoutParams rpAv=lp(dp(220),dp(46),0); rpAv.topMargin=dp(8);
+                propsInner.addView(repAv,rpAv);
                 break; }
             case "web": webProps(l); break;
             case "png": pngProps(l); break;
@@ -1660,13 +1740,23 @@ public class MainActivity extends Activity {
             propsInner.addView(tv(l.stillBmp!=null?"Still image — no emotes.":
                 "No expressions on this model. Add them in Model Editor.",13,LGREY,false));
         }else{
-            JSONArray active=s.optJSONArray("activeEmotes");
+            // 0.26 (Cat): scene Active is this layer's auto-switch mix
+            // only. It must NOT overwrite the model default (Edit Model
+            // Active), which is what a freshly loaded model starts with
+            // and what the Default button below restores.
             for(Expression e:l.model.expressions){
-                boolean on=e.active || (active!=null && jsonArrayContains(active,e.name));
+                boolean on=sceneEmoteActive(l,e);
                 propsInner.addView(check(e.name+(e.silent?" (Silent)":""),on,checked->{
-                    e.active=checked; syncActiveEmotes(l); writeEmotesSync(l); markDirty();
+                    setSceneEmoteActive(l,e.name,checked); markDirty();
                 }));
             }
+            Button defBtn=smallBtn("Default",v->{
+                applyModelDefaultActive(l,true);
+                markDirty(); refreshProps();
+                toast("Active set to model default");
+            });
+            LinearLayout.LayoutParams dbp=lp(dp(200),dp(46),0);
+            dbp.topMargin=dp(8); propsInner.addView(defBtn,dbp);
         }
         // --- Hotkeys (assigning only; no hover resize/opacity) ---
         propsInner.addView(sectionTitle("Hotkeys"));
@@ -1710,37 +1800,49 @@ public class MainActivity extends Activity {
         for(int i=0;i<a.length();i++) if(v.equals(a.optString(i))) return true;
         return false;
     }
-    void syncActiveEmotes(Layer l){
+    // 0.26 Active/Default split (Cat):
+    // - Expression.active = MODEL DEFAULT, set in Edit Model, saved in
+    //   the model's emotes.txt. A model loaded into a scene starts
+    //   with exactly these Active.
+    // - Layer png "activeEmotes" = THIS SCENE layer's auto-switch mix.
+    //   Changing it in scene Properties never touches the model.
+    // - "Default" button (bottom of Set Active) resets the scene mix
+    //   back to the model default, re-read fresh from disk.
+    boolean sceneEmoteActive(Layer l,Expression e){
+        JSONArray a=l.png.optJSONArray("activeEmotes");
+        if(a==null) return e.active; // never customised: model default
+        return jsonArrayContains(a,e.name);
+    }
+    void setSceneEmoteActive(Layer l,String name,boolean on){
+        // Materialise the effective mix first so toggling one emote
+        // does not drop the others that came from the model default.
+        JSONArray a=l.png.optJSONArray("activeEmotes");
+        JSONArray out=new JSONArray();
+        if(l.model!=null) for(Expression e:l.model.expressions){
+            boolean cur=a==null?e.active:jsonArrayContains(a,e.name);
+            if(e.name.equals(name)) cur=on;
+            if(cur) out.put(e.name);
+        }
+        put(l.png,"activeEmotes",out);
+    }
+    // Set this layer's scene mix from the model default. reload=true
+    // re-reads emotes.txt from disk first (Default button), so edits
+    // made in Model Editor since the scene loaded are picked up.
+    void applyModelDefaultActive(Layer l,boolean reload){
+        if(l.model==null) return;
+        if(reload&&l.modelName!=null&&!l.modelName.isEmpty()){
+            try{
+                Model fresh=loadModels(DCIM_BC_MODELS).get(l.modelName);
+                if(fresh!=null) for(Expression e:l.model.expressions)
+                    for(Expression fe:fresh.expressions)
+                        if(e.name.equals(fe.name)){
+                            e.active=fe.active; e.silent=fe.silent;
+                        }
+            }catch(Exception ignored){}
+        }
         JSONArray a=new JSONArray();
-        if(l.model!=null) for(Expression e:l.model.expressions) if(e.active) a.put(e.name);
+        for(Expression e:l.model.expressions) if(e.active) a.put(e.name);
         put(l.png,"activeEmotes",a);
-    }
-    // Write Active/Silent back to Broadcaster model emotes.txt, and to the OG
-    // PNGtuber model of the same name where it exists/readable, keeping sync.
-    void writeEmotesSync(Layer l){
-        if(l.model==null||l.modelName==null||l.modelName.isEmpty()) return;
-        StringBuilder sb=new StringBuilder();
-        for(Expression e:l.model.expressions)
-            sb.append(e.name).append("\t").append(e.active?1:0)
-              .append("\t").append(e.silent?1:0).append("\n");
-        writeDcimText(DCIM_BC_MODELS+"/"+l.modelName+"/","emotes.txt",sb.toString());
-        try{
-            if(loadModels(DCIM_PNG_MODELS).containsKey(l.modelName))
-                writeDcimText(DCIM_PNG_MODELS+"/"+l.modelName+"/","emotes.txt",sb.toString());
-        }catch(Exception e){}
-    }
-    // Carry Active/Silent from OG PNGtuber model (same name) into this layer.
-    void mergeOgActiveEmotes(Layer l){
-        if(l.model==null||l.modelName==null||l.ogMerged) return;
-        l.ogMerged=true;
-        try{
-            Model og=loadModels(DCIM_PNG_MODELS).get(l.modelName);
-            if(og==null) return;
-            for(Expression e:l.model.expressions)
-                for(Expression oe:og.expressions)
-                    if(e.name.equals(oe.name)){ e.active=oe.active; e.silent=oe.silent; }
-        }catch(Exception e){}
-        syncActiveEmotes(l); writeEmotesSync(l);
     }
     void amountSlider(Layer l,String label,String key){
         TextView t=tv(label+": "+l.png.optInt(key,10)+"%",14,LGREY,false);
@@ -1971,7 +2073,7 @@ public class MainActivity extends Activity {
                 ensureBitmaps(fm);
                 Bitmap b=modelThumb(fm);
                 if(b!=null) l.aspect=(float)b.getHeight()/b.getWidth();
-                sizeFromAspect(l,.35f); mergeOgActiveEmotes(l);
+                sizeFromAspect(l,.35f); applyModelDefaultActive(l,false);
                 addLayer(l);
             });
             LinearLayout.LayoutParams p=lp(0,-2,1); p.setMargins(dp(6),dp(6),dp(6),dp(6));
@@ -2020,7 +2122,7 @@ public class MainActivity extends Activity {
                     l.modelName=fm.name; l.model=fm; ensureBitmaps(fm);
                     Bitmap b=modelThumb(fm);
                     if(b!=null) l.aspect=(float)b.getHeight()/b.getWidth();
-                    sizeFromAspect(l,.35f); mergeOgActiveEmotes(l);
+                    sizeFromAspect(l,.35f); applyModelDefaultActive(l,false);
                     addLayer(l);
                 });
             }
@@ -2154,7 +2256,7 @@ public class MainActivity extends Activity {
         for(int i=0;i<l.model.expressions.size();i++){
             Expression e=l.model.expressions.get(i);
             if(e.silent) continue;
-            if(e.active||(arr!=null&&jsonArrayContains(arr,e.name))) active.add(i);
+            if(arr==null?e.active:jsonArrayContains(arr,e.name)) active.add(i);
         }
         // silent emote after silence
         int silentIdx=-1;
@@ -2270,6 +2372,7 @@ public class MainActivity extends Activity {
                 }
                 errors=0;
                 lastMouthReadAt=System.currentTimeMillis();
+                NoiseSuppressor.feedCapture(buf,n); // 0.26 profile capture
                 boolean allZero=true;
                 for(int i=0;i<n;i++) if(buf[i]!=0){ allZero=false; break; }
                 long nowZ=System.currentTimeMillis();
@@ -2530,7 +2633,7 @@ public class MainActivity extends Activity {
             ee.nameField.setBackground(roundStroke(Color.rgb(48,42,70),ORANGE,12));
             ee.nameField.setPadding(dp(10),dp(6),dp(10),dp(6));
             hr.addView(ee.nameField,lp(dp(300),-2,0));
-            hr.addView(check("Active",ee.active,on->{ ee.active=on; editorDirty=true; }));
+            hr.addView(check("Active (Default)",ee.active,on->{ ee.active=on; editorDirty=true; }));
             hr.addView(check("Silent",ee.silent,on->{
                 ee.silent=on; editorDirty=true;
                 if(on) for(EditorExpr o:editorExprs) if(o!=ee) o.silent=false;
@@ -2654,10 +2757,23 @@ public class MainActivity extends Activity {
         for(String dn:deletedExprNames)
             for(int i=0;i<4;i++)
                 deleteDcimFile(DCIM_BC_MODELS+"/"+name+"/Emotes/"+dn+"/",STATE_FILES[i]+".png");
+        // 0.26: Active (Default) + Silent must actually land in
+        // emotes.txt — write, then read back and verify, instead of
+        // assuming. Also keep the same-name PNG Camera model in sync
+        // (previous cross-app behaviour), so its Active matches.
         writeDcimText(DCIM_BC_MODELS+"/"+name+"/","emotes.txt",sb.toString());
+        String back=readDcimText(DCIM_BC_MODELS+"/"+name+"/","emotes.txt");
+        boolean activeSaved=sb.length()==0
+            ||(back!=null&&back.trim().equals(sb.toString().trim()));
+        if(!activeSaved) ok=false;
+        try{
+            if(loadModels(DCIM_PNG_MODELS).containsKey(name))
+                writeDcimText(DCIM_PNG_MODELS+"/"+name+"/","emotes.txt",sb.toString());
+        }catch(Exception ignored){}
         if(renamed) deleteModelFiles(DCIM_BC_MODELS,editingName);
         editorDirty=false;
-        toast(ok?"Saved to DCIM/Orange Cat Broadcaster/PNGtuber/Models/"+name
+        toast(!activeSaved?"Saved, but Active settings did not save — try Save again"
+            :ok?"Saved to DCIM/Orange Cat Broadcaster/PNGtuber/Models/"+name
                 :"Saved with errors — check model");
         showModelGallery();
     }
@@ -3495,6 +3611,19 @@ public class MainActivity extends Activity {
         }
     }
     void startBubbleService(){ startBubbleAction(BubbleService.ACTION_SHOW_BUBBLE); }
+    // 0.27 (Cat: "Recording started, bubble did not appear"): the
+    // bubble pops up whenever recording or streaming is active, in
+    // Active mode too — previously it only appeared in Background
+    // mode. Needs the overlay permission; without it, say so once.
+    boolean bubblePermToastShown=false;
+    void showBubbleForSession(){
+        if(android.provider.Settings.canDrawOverlays(this)){
+            startBubbleService();
+        }else if(!bubblePermToastShown){
+            bubblePermToastShown=true;
+            toast("Allow 'Display over other apps' for the bubble during recording/streaming");
+        }
+    }
     void startBackgroundRecording(){
         Engine.backgroundMode=true;
         if(startRecordingInternal()){
@@ -3635,19 +3764,29 @@ public class MainActivity extends Activity {
         for(Layer l:layersSnapshot()) if(l.type.equals("web")) return true;
         return false;
     }
+    boolean sceneHasMediaLayer(){
+        for(Layer l:layersSnapshot())
+            if(l.type.equals("music")||l.type.equals("video")) return true;
+        return false;
+    }
     ArrayList<Recorder.MediaSpec> mediaSpecs(){
         ArrayList<Recorder.MediaSpec> specs=new ArrayList<>();
-        // Web audio attempt: own-app playback capture hears web + media
-        // players, so decoder mixing would double-count them.
-        if(streamBackground&&Engine.projection!=null&&sceneHasWebLayer()) return specs;
+        // 0.25 (Cat: scene audio playing but not recorded, music AND
+        // video layers): music/video layers are ALWAYS decoded into
+        // the mix. The old web-layer exclusion dropped them entirely
+        // and relied on own-app playback capture, which can capture
+        // nothing. Web capture is now only used when the scene has a
+        // web layer and no music/video layer to double-count.
         for(Layer l:layersSnapshot()){
             if(!(l.type.equals("music")||l.type.equals("video"))) continue;
             if(l.uri==null||l.uri.isEmpty()) continue;
             long pos=0;
             try{ if(l.player!=null) pos=l.player.getCurrentPosition(); }
             catch(Exception ignored){}
-            specs.add(new Recorder.MediaSpec(Uri.parse(l.uri),l.loop,l.mute,
-                l.volume,pos,l.name));
+            Recorder.MediaSpec spec=new Recorder.MediaSpec(Uri.parse(l.uri),l.loop,l.mute,
+                l.volume,pos,l.name);
+            spec.isVideo=l.type.equals("video");
+            specs.add(spec);
         }
         return specs;
     }
@@ -3699,7 +3838,8 @@ public class MainActivity extends Activity {
                 mediaSpecs(),
                 streamBackground?Engine.projection:null);
             recorder.setVideoBitrate(qualityBitrate());
-            recorder.setWebAudio(streamBackground&&Engine.projection!=null&&sceneHasWebLayer());
+            recorder.setWebAudio(streamBackground&&Engine.projection!=null
+                &&sceneHasWebLayer()&&!sceneHasMediaLayer());
             recorder.start(null);
             encoderStarted=true;
             // Mic FGS (microphone type) asserted now, while the activity
@@ -3753,6 +3893,9 @@ public class MainActivity extends Activity {
         try{
             Engine.recording=true;
             if(!ensureEncoder()){ Engine.recording=false; return false; }
+            // 0.25: sync the mix to the CURRENT scene (music + video +
+            // mic) even if the encoder was already running.
+            recorder.updateMediaSpecs(mediaSpecs());
             recordTempFile=new java.io.File(getCacheDir(),
                 "ocb-"+System.currentTimeMillis()+".mp4");
             ParcelFileDescriptor pfd=ParcelFileDescriptor.open(recordTempFile,
@@ -3761,6 +3904,7 @@ public class MainActivity extends Activity {
             recorder.startRecordingFile(pfd);
             try{ pfd.close(); }catch(Exception e){}
             updateStreamButtons();
+            showBubbleForSession(); // 0.27: bubble in Active too
             toast("Recording started");
             return true;
         }catch(Exception e){
@@ -3778,6 +3922,7 @@ public class MainActivity extends Activity {
         Engine.streaming=true;
         connectAllChats(); // now streaming: YouTube chat capture starts
         if(!ensureEncoder()){ Engine.streaming=false; connectAllChats(); return; }
+        recorder.updateMediaSpecs(mediaSpecs()); // current scene audio mix
         // Record VOD: record the stream at recording quality.
         if(prefs.getBoolean("recordVod",true)&&!Engine.recording){
             try{
@@ -3809,7 +3954,8 @@ public class MainActivity extends Activity {
                 recorder.setSink(fanoutSink());
                 rc.start(); started[0]++;
                 updateStreamButtons();
-                if(streamBackground){ startBubbleService(); moveTaskToBack(true); }
+                showBubbleForSession(); // 0.27: bubble in Active too
+                if(streamBackground) moveTaskToBack(true);
             }catch(Exception e){ toast("Output failed: "+e.getMessage()); }
             maybeDone.run();
         });
@@ -3888,7 +4034,7 @@ public class MainActivity extends Activity {
         updateStreamButtons(); maybeStopEncoder();
         layoutRetries=0; ui.post(this::layoutLayers);
         if(canvas!=null) canvas.invalidate();
-        if(!Engine.recording&&streamBackground) hideBubbleService();
+        if(!Engine.recording) hideBubbleService(); // 0.27
     }
     void hideBubbleService(){
         // Keep capture/FGS if projection held in Background mode; hide bubble only.
@@ -3929,9 +4075,15 @@ public class MainActivity extends Activity {
             return;
         }
         new Thread(()->{
-            try{ r.stopRecordingFile(); }catch(Throwable e){
-                android.util.Log.e("OCB","stop recording file failed",e); }
-            if(!Engine.streaming){
+            if(Engine.streaming){
+                // Stream continues: close only the recording file.
+                try{ r.stopRecordingFile(); }catch(Throwable e){
+                    android.util.Log.e("OCB","stop recording file failed",e); }
+            }else{
+                // 0.25: stop the encoder FIRST — Recorder.stop drains
+                // the final audio/video samples into the muxer and
+                // then stops it. The old order stopped the muxer
+                // first and threw the drained tail away.
                 Recorder rr=recorder; recorder=null; encoderStarted=false;
                 if(recordStatusTick!=null) ui.removeCallbacks(recordStatusTick);
                 stoppingEncoder=true;
@@ -3947,7 +4099,7 @@ public class MainActivity extends Activity {
                     else if(r.micPeak<0.001&&!Engine.micMuted)
                         toast("⚠ Mic was silent in that recording");
                     updateStreamButtons();
-                    if(!Engine.streaming&&streamBackground) hideBubbleService();
+                    if(!Engine.streaming) hideBubbleService(); // 0.27
                     stopMicFgsIfIdle();
                     startMicIfNeeded();
                 }catch(Throwable e){ android.util.Log.e("OCB","stop UI failed",e); }
@@ -4238,23 +4390,77 @@ public class MainActivity extends Activity {
         p.setTextSize(Math.max(16f,r*0.62f));
         c.drawText("Loading…",cx,cy+r+stroke+p.getTextSize()*1.15f,p);
     }
-    Bitmap videoFrameFor(Layer l){
+    // 0.27 lag fix. Before: MediaMetadataRetriever seek+decode of a
+    // full-res frame every 500ms on a fresh thread — recorded video
+    // layers updated at 2fps and the seek-decode thrashed the CPU
+    // against the encoder + preview decoder ("super laggy", and the
+    // uploaded recording measured 24.6fps irregular instead of 30).
+    // Now: grab the TextureView's actual playing frame, scaled to the
+    // layer's composite size, at up to 30fps (adaptive: if a grab
+    // takes >12ms, grab every other frame). Retriever is only the
+    // fallback when the texture is unavailable (Background mode,
+    // activity not visible), scaled + single-flight + adaptive.
+    Bitmap videoFrameFor(Layer l,float destW,float destH){
         long now=System.currentTimeMillis();
-        if(l.videoFrame!=null&&now-l.videoFrameAt<500) return l.videoFrame;
-        if(now-l.videoFrameAt<500) return l.videoFrame;
-        l.videoFrameAt=now;
+        int gw=Math.max(160,Math.min(1280,(int)destW));
+        int gh=Math.max(90,(int)(gw*(destH/Math.max(1f,destW))));
+        if(l.view instanceof TextureView){
+            TextureView tvv=(TextureView)l.view;
+            if(tvv.isAvailable()){
+                long interval=l.videoGrabMs>12?66:33;
+                if(l.videoFrame==null||now-l.videoFrameAt>=interval){
+                    long t0=System.nanoTime();
+                    try{
+                        if(l.videoFrame==null||l.videoFrame.getWidth()!=gw
+                                ||l.videoFrame.getHeight()!=gh)
+                            l.videoFrame=Bitmap.createBitmap(gw,gh,Bitmap.Config.ARGB_8888);
+                        tvv.getBitmap(l.videoFrame);
+                        l.videoFrameAt=now;
+                    }catch(Exception ignored){}
+                    l.videoGrabMs=(System.nanoTime()-t0)/1_000_000;
+                }
+                return l.videoFrame;
+            }
+        }
+        // Fallback (Background): scaled retriever frame, single-flight.
+        if(l.videoFrame!=null&&now-l.videoFrameAt<250) return l.videoFrame;
+        if(l.videoGrabBusy) return l.videoFrame;
+        if(now-l.videoFrameAt<250) return l.videoFrame;
+        l.videoGrabBusy=true; l.videoFrameAt=now;
         new Thread(()->{
             try{
                 MediaMetadataRetriever r=new MediaMetadataRetriever();
                 r.setDataSource(this,Uri.parse(l.uri));
                 long posUs=0;
                 try{ if(l.player!=null) posUs=l.player.getCurrentPosition()*1000L; }catch(Exception e){}
-                Bitmap b=r.getFrameAtTime(posUs,MediaMetadataRetriever.OPTION_CLOSEST);
+                Bitmap b=null;
+                try{ b=r.getScaledFrameAtTime(posUs,
+                    MediaMetadataRetriever.OPTION_CLOSEST,gw,gh); }
+                catch(Exception ignored){}
+                if(b==null) b=r.getFrameAtTime(posUs,MediaMetadataRetriever.OPTION_CLOSEST);
                 r.release();
                 if(b!=null) l.videoFrame=b;
-            }catch(Exception e){}
-        }).start();
+            }catch(Exception ignored){}
+            l.videoGrabBusy=false;
+        },"ocb-vframe").start();
         return l.videoFrame;
+    }
+    // Pre-scaled copy for the composite: 1:1 blit instead of software
+    // scaling a full-res bitmap with filtering every frame.
+    Bitmap scaledFor(Layer l,Bitmap b,int dw,int dh){
+        if(b==null||dw<=0||dh<=0) return b;
+        if(Math.abs(b.getWidth()-dw)<8&&Math.abs(b.getHeight()-dh)<8) return b;
+        if(l.scaledW!=dw||l.scaledH!=dh){
+            l.scaledCache.clear(); l.scaledW=dw; l.scaledH=dh;
+        }
+        Bitmap sc=l.scaledCache.get(b);
+        if(sc==null){
+            if(l.scaledCache.size()>24) l.scaledCache.clear();
+            try{ sc=Bitmap.createScaledBitmap(b,dw,dh,true); }
+            catch(Exception e){ return b; }
+            l.scaledCache.put(b,sc);
+        }
+        return sc;
     }
     void drawSceneToCanvas(Canvas c,int W,int H){
         c.drawColor(Color.BLACK);
@@ -4271,10 +4477,11 @@ public class MainActivity extends Activity {
                 switch(l.type){
                     case "image": {
                         if(l.bmp==null&&l.uri!=null&&!l.uri.isEmpty()) l.bmp=decode(Uri.parse(l.uri));
-                        if(l.bmp!=null) c.drawBitmap(l.bmp,null,dest,paint);
+                        if(l.bmp!=null) c.drawBitmap(
+                            scaledFor(l,l.bmp,(int)lw,(int)lh),null,dest,paint);
                         break; }
                     case "video": {
-                        Bitmap f=videoFrameFor(l);
+                        Bitmap f=videoFrameFor(l,lw,lh);
                         if(f!=null) c.drawBitmap(f,null,dest,paint);
                         break; }
                     case "web": {
@@ -4324,7 +4531,12 @@ public class MainActivity extends Activity {
                             float dw=b.getWidth()*fit*sx, dh=b.getHeight()*fit*sy;
                             float bottom=(b.getHeight()*fit)/2f+offY;
                             RectF d=new RectF(offX-dw/2,bottom-dh,offX+dw/2,bottom);
-                            c.drawBitmap(b,null,d,paint);
+                            // Cache at the un-animated size; bounce/pop
+                            // scale from there (near 1:1 most frames).
+                            Bitmap sb=scaledFor(l,b,
+                                Math.max(8,(int)(b.getWidth()*fit)),
+                                Math.max(8,(int)(b.getHeight()*fit)));
+                            c.drawBitmap(sb,null,d,paint);
                         }
                         break; }
                     case "chat": {
@@ -4351,8 +4563,13 @@ public class MainActivity extends Activity {
                 tp.setAlpha((int)(255*Math.max(0,Math.min(1,Engine.transitionAlpha))));
                 c.drawRect(0,0,W,H,tp); }
         }
-        // capture web frames on UI thread for next frames
-        ui.post(()->{
+        // capture web frames on UI thread for next frames (0.27: only
+        // post when a web layer actually needs a refresh — posting a
+        // runnable to the UI thread 30x/s unconditionally added lag)
+        boolean webDue=false;
+        for(Layer l:drawLayers) if(l.type.equals("web")&&l.web!=null
+                &&System.currentTimeMillis()-l.webBmpAt>500) webDue=true;
+        if(webDue) ui.post(()->{
             for(Layer l:layersSnapshot()) if(l.type.equals("web")&&l.web!=null
                     &&l.web.getWidth()>0&&System.currentTimeMillis()-l.webBmpAt>500){
                 try{

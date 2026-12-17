@@ -50,6 +50,10 @@ public class Recorder {
     public static class MediaSpec {
         public Uri uri; public boolean loop,mute; public float volume=.8f;
         public long startPosMs; public String label="";
+        // 0.27: a video layer with no audio track (e.g. a montage,
+        // which is silent by design) is not an error and must not
+        // mask a real music decode failure behind one shared warning.
+        public boolean isVideo=false;
         public MediaSpec(Uri u,boolean l,boolean m,float v,long pos,String label){
             uri=u; loop=l; mute=m; volume=v; startPosMs=pos; this.label=label;
         }
@@ -74,6 +78,12 @@ public class Recorder {
     private MediaFormat videoFormat,audioFormat;
     private volatile boolean muxerWantVideoKey=true;
     private int videoTrack=-1,audioTrack=-1; private boolean muxerStarted;
+    // 0.25: per-track muxer timestamp base, reset when a recording file
+    // starts, so a file started after the encoder has been running
+    // (stream first, record later) still begins near pts 0 on BOTH
+    // tracks instead of carrying a large offset some players treat as
+    // a missing/silent audio track. RTMP sink keeps global pts.
+    private long muxBaseVideo=-1,muxBaseAudio=-1,lastMuxVideo=-1,lastMuxAudio=-1;
     private final Object muxerLock=new Object();
     private long startNs,firstVideoPts=-1,firstAudioPts=-1,lastVideoPts=-1,lastAudioPts=-1;
     private final List<MediaDecoder> decoders =
@@ -81,6 +91,30 @@ public class Recorder {
     private final ShortRing micRing = new ShortRing(SR*2);          // mono
     private final ShortRing captureRing = new ShortRing(SR*2*2);    // stereo
     private volatile AudioRecord micRecord, captureRecord, webCaptureRecord;
+    // 0.26: Android built-in noise suppression effect on the mic
+    // (toggle in bubble Settings); profile subtraction is separate,
+    // in the mixer (NoiseSuppressor).
+    private volatile android.media.audiofx.NoiseSuppressor nsEffect;
+    private final NoiseSuppressor noiseSuppressor=new NoiseSuppressor();
+    public void setNoiseSuppressionEnabled(boolean on){
+        android.media.audiofx.NoiseSuppressor e=nsEffect;
+        if(e!=null) try{ e.setEnabled(on); }catch(Throwable ignored){}
+    }
+    private void attachNoiseEffect(AudioRecord rec){
+        releaseNoiseEffect();
+        if(rec==null) return;
+        try{
+            if(android.media.audiofx.NoiseSuppressor.isAvailable()){
+                nsEffect=android.media.audiofx.NoiseSuppressor.create(
+                    rec.getAudioSessionId());
+                if(nsEffect!=null) nsEffect.setEnabled(NoiseSuppressor.enabled);
+            }
+        }catch(Throwable e){ Log.w(TAG,"noise suppressor effect failed",e); }
+    }
+    private void releaseNoiseEffect(){
+        android.media.audiofx.NoiseSuppressor e=nsEffect; nsEffect=null;
+        if(e!=null) try{ e.release(); }catch(Throwable ignored){}
+    }
     private final ShortRing webRing = new ShortRing(SR*2*2);
     private volatile int micRate=SR;
     private volatile int currentMicDeviceId=-1; private long lastMicCheck;
@@ -142,6 +176,7 @@ public class Recorder {
             if(muxer!=null) return;
             muxer=new MediaMuxer(pfd.getFileDescriptor(),MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
             videoTrack=-1; audioTrack=-1; muxerStarted=false; muxerWantVideoKey=true;
+            muxBaseVideo=-1; muxBaseAudio=-1; lastMuxVideo=-1; lastMuxAudio=-1;
             pending.clear(); pendingBytes=0;
             if(videoFormat!=null) videoTrack=muxer.addTrack(videoFormat);
             if(audioFormat!=null) audioTrack=muxer.addTrack(audioFormat);
@@ -161,7 +196,12 @@ public class Recorder {
         vf.setInteger(MediaFormat.KEY_COLOR_FORMAT,MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         vf.setInteger(MediaFormat.KEY_BIT_RATE,videoBitrate>0?videoBitrate:(int)Math.min(16_000_000L,(long)width*height*6));
         vf.setInteger(MediaFormat.KEY_FRAME_RATE,30);
-        vf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,1);
+        // 0.27 lag fix: keyframe every 1s caused periodic encode
+        // spikes; 2s is the streaming standard. Realtime priority +
+        // operating rate tell the encoder to keep up, not save power.
+        vf.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL,2);
+        try{ vf.setInteger(MediaFormat.KEY_OPERATING_RATE,30); }catch(Exception ignored){}
+        try{ vf.setInteger(MediaFormat.KEY_PRIORITY,0); }catch(Exception ignored){}
         videoCodec=MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
         videoCodec.configure(vf,null,null,MediaCodec.CONFIGURE_FLAG_ENCODE);
         inputSurface=videoCodec.createInputSurface(); videoCodec.start();
@@ -202,11 +242,15 @@ public class Recorder {
             if(specs!=null) for(MediaSpec s:specs){
                 MediaDecoder keep=null;
                 for(MediaDecoder md:old)
-                    if(md.spec.uri!=null&&md.spec.uri.equals(s.uri)){ keep=md; break; }
+                    // 0.25: never keep a dead decoder (errored/finished/
+                    // stalled) just because the uri matches — that left
+                    // scene music/video silent in the mix while the
+                    // layer players played aloud.
+                    if(md.alive&&md.spec.uri!=null&&md.spec.uri.equals(s.uri)){ keep=md; break; }
                 if(keep!=null){
                     old.remove(keep);
                     keep.spec.mute=s.mute; keep.spec.volume=s.volume;
-                    keep.spec.loop=s.loop; keep.spec.label=s.label;
+                    keep.spec.loop=s.loop; keep.spec.label=s.label; keep.spec.isVideo=s.isVideo;
                     decoders.add(keep);
                 }else{
                     MediaDecoder md=new MediaDecoder(ctx,s);
@@ -232,6 +276,14 @@ public class Recorder {
                     decoders.set(i,fresh); fresh.start();
                 }
             }
+        }
+    }
+
+    public void setMediaLoop(String uriStr,boolean loop){
+        synchronized(decoders){
+            for(MediaDecoder md:decoders)
+                if(md.spec.uri!=null&&md.spec.uri.toString().equals(uriStr))
+                    md.spec.loop=loop;
         }
     }
 
@@ -269,6 +321,7 @@ public class Recorder {
                 }
                 micRate=t[1]; // remember sample rate for resampling
                 micError=null;
+                attachNoiseEffect(rec);
                 Log.i(TAG,"mic ok source="+t[0]+" rate="+t[1]);
                 return rec;
             }catch(Exception e){
@@ -423,6 +476,8 @@ public class Recorder {
                 }else zeroSince=0;
                 int rate=micRate;
                 if(rate==SR){
+                    // 0.26: raw mic feeds noise-profile capture
+                    NoiseSuppressor.feedCapture(buf,n);
                     micRing.offer(buf,0,n);
                 }else{
                     // linear resample to 44.1k
@@ -434,6 +489,7 @@ public class Recorder {
                         double f=pos-i0;
                         rs[i]=(short)(buf[i0]*(1-f)+buf[i1]*f);
                     }
+                    NoiseSuppressor.feedCapture(rs,rs.length);
                     micRing.offer(rs,0,rs.length);
                 }
             }else{
@@ -562,7 +618,12 @@ public class Recorder {
                 try{ c=inputSurface.lockCanvas(null); if(c!=null) drawer.draw(c,width,height); }
                 catch(Exception ignored){}
                 finally{ if(c!=null) try{inputSurface.unlockCanvasAndPost(c);}catch(Exception ignored){} }
-                next+=interval; if(next<now) next=now+interval;
+                // 0.27: stay on the 30fps cadence grid. The old
+                // next=now+interval shifted phase after every slow
+                // frame, giving irregular 32-47ms intervals (judder;
+                // measured 24.6fps in Cat's uploaded recording).
+                next+=interval;
+                if(next<now) next+=interval*((now-next)/interval+1);
             }
             drain(videoCodec,info,true,2000);
         }
@@ -582,7 +643,11 @@ public class Recorder {
             Arrays.fill(micFrame,(short)0);
             Arrays.fill(capFrame,(short)0); Arrays.fill(webFrame,(short)0);
             micRing.poll(micFrame,FRAME);
+            // 0.26: profile noise subtraction on the mic only (music /
+            // video / capture untouched). No-op without a profile.
+            noiseSuppressor.process(micFrame);
             if(projection!=null){ captureRing.poll(capFrame,FRAME*2); webRing.poll(webFrame,FRAME*2); }
+            reviveDeadDecoders();
             ArrayList<MediaDecoder> decs;
             synchronized(decoders){ decs=new ArrayList<>(decoders); }
             int[][] media=new int[decs.size()][];
@@ -662,6 +727,60 @@ public class Recorder {
         }catch(Exception ignored){}
         drainUntilEos(audioCodec,info,false);
     }
+    // 0.25 decoder watchdog: a music/video decoder that errored,
+    // finished early (seek past end) or stalled must not leave the
+    // scene audio out of the recording while it plays aloud. Restart
+    // it (bounded retries, backoff); a non-loop track that finished
+    // normally is left finished.
+    // 0.27: mediaError is the first real per-decoder error, so a
+    // silent montage can no longer hide a music decode failure.
+    void refreshMediaError(){
+        String err=null;
+        synchronized(decoders){
+            for(MediaDecoder md:decoders) if(md.error!=null){ err=md.error; break; }
+        }
+        mediaError=err;
+    }
+    private long lastReviveCheck;
+    private void reviveDeadDecoders(){
+        long now=System.currentTimeMillis();
+        if(now-lastReviveCheck<1000) return;
+        lastReviveCheck=now;
+        synchronized(decoders){
+            for(int i=0;i<decoders.size();i++){
+                MediaDecoder md=decoders.get(i);
+                if(md.alive&&md.retries>0&&md.framesDecoded>200
+                        &&now-md.lastFrameAt<2000) md.retries=0;
+                if(md.spec.mute) continue;
+                boolean stalled=md.alive&&md.lastFrameAt>0
+                    &&now-md.lastFrameAt>5000&&md.ring.size()==0;
+                boolean dead=!md.alive&&!md.finishedNormally;
+                if(!dead&&!stalled) continue;
+                if(now-md.startedAt<3000) continue;
+                // 0.27: no hard retry cap (5 failures used to leave
+                // music dead for the whole recording); back off
+                // 3s -> 30s instead. Retries reset after a decoder
+                // delivers frames successfully for a while (below).
+                long backoff=Math.min(30000,3000L<<Math.min(3,md.retries));
+                if(now-md.lastReviveAt<backoff&&md.retries>0) continue;
+                Log.w(TAG,"reviving media decoder "+md.spec.label
+                    +(stalled?" (stalled)":" (dead)")
+                    +" retry "+(md.retries+1));
+                md.stop();
+                long pos=md.retries==0
+                    ? md.spec.startPosMs+(now-md.startedAt) : 0;
+                MediaSpec ns=new MediaSpec(md.spec.uri,md.spec.loop,
+                    md.spec.mute,md.spec.volume,pos,md.spec.label);
+                ns.isVideo=md.spec.isVideo;
+                MediaDecoder fresh=new MediaDecoder(ctx,ns);
+                fresh.retries=md.retries+1;
+                fresh.lastReviveAt=now;
+                fresh.error=md.error;
+                decoders.set(i,fresh);
+                fresh.start();
+            }
+        }
+    }
     private static int clamp(int v){ return Math.max(-32768,Math.min(32767,v)); }
     private static void sleep(long ms){ sleep(ms,0); }
     private static void sleep(long ms,int ns){
@@ -694,6 +813,24 @@ public class Recorder {
             lastAudioPts=info.presentationTimeUs;
         }
         if(info.presentationTimeUs<0) info.presentationTimeUs=0;
+    }
+    // File-local pts: first sample of each track in a recording file
+    // becomes ~0 (video waits for a keyframe). Returns -1 to skip.
+    private long muxPtsFor(boolean video,long pts,boolean key){
+        if(video){
+            if(muxBaseVideo<0){
+                if(muxerWantVideoKey&&!key) return -1;
+                muxerWantVideoKey=false; muxBaseVideo=pts; lastMuxVideo=-1;
+            }
+            long mp=Math.max(0,pts-muxBaseVideo);
+            if(mp<=lastMuxVideo) mp=lastMuxVideo+1000;
+            lastMuxVideo=mp; return mp;
+        }else{
+            if(muxBaseAudio<0){ muxBaseAudio=pts; lastMuxAudio=-1; }
+            long mp=Math.max(0,pts-muxBaseAudio);
+            if(mp<=lastMuxAudio) mp=lastMuxAudio+1000;
+            lastMuxAudio=mp; return mp;
+        }
     }
     // Returns true when EOS sample seen.
     private boolean drain(MediaCodec codec,MediaCodec.BufferInfo info,boolean video,long timeout){
@@ -735,19 +872,22 @@ public class Recorder {
                         catch(Exception e){}
                     }
                     synchronized(muxerLock){
-                        if(muxerStarted){
-                            if(video&&muxerWantVideoKey&&!key){
-                                // wait for keyframe after late muxer start
-                            }else{
-                                if(video) muxerWantVideoKey=false;
-                                try{muxer.writeSampleData(video?videoTrack:audioTrack,buf,info);}
-                                catch(Exception e){ Log.e(TAG,"mux write failed",e); }
+                        if(muxer!=null){
+                            long muxPts=muxPtsFor(video,info.presentationTimeUs,key);
+                            if(muxPts>=0){
+                                MediaCodec.BufferInfo mi=new MediaCodec.BufferInfo();
+                                mi.set(0,info.size,muxPts,info.flags);
+                                if(muxerStarted){
+                                    try{muxer.writeSampleData(
+                                        video?videoTrack:audioTrack,buf,mi);}
+                                    catch(Exception e){ Log.e(TAG,"mux write failed",e); }
+                                }else if(pendingBytes<16_000_000L){
+                                    byte[] copy=new byte[info.size];
+                                    buf.get(copy);
+                                    pending.add(new Pending(video,copy,mi));
+                                    pendingBytes+=copy.length;
+                                }
                             }
-                        }else if(muxer!=null&&pendingBytes<16_000_000L){
-                            byte[] copy=new byte[info.size];
-                            buf.get(copy);
-                            pending.add(new Pending(video,copy,info));
-                            pendingBytes+=copy.length;
                         }
                     }
                 }
@@ -789,6 +929,7 @@ public class Recorder {
         synchronized(decoders){ for(MediaDecoder md:decoders) md.stop(); }
         join(videoThread); join(audioThread); join(micThread); join(captureThread); join(webCaptureThread);
         join(micWatchdogThread);
+        releaseNoiseEffect();
         stopRelease(m); micRecord=null;
         stopRelease(captureRecord); captureRecord=null;
         stopRelease(webCaptureRecord); webCaptureRecord=null;
@@ -825,6 +966,7 @@ public class Recorder {
             buf[(head+size)%buf.length]=r; size++;
             return true;
         }
+        synchronized int size(){ return size; }
         // Fill dst[0..n), zero-padding underrun. Returns samples taken.
         synchronized int poll(short[] dst,int n){
             int take=Math.min(n,size);
@@ -840,9 +982,16 @@ public class Recorder {
         final Context ctx; final MediaSpec spec;
         final ShortRing ring=new ShortRing(SR*2*2);
         volatile boolean run; Thread thread;
+        volatile boolean alive, finishedNormally;
+        volatile long startedAt, lastFrameAt, framesDecoded;
+        volatile String error; // 0.27 per-decoder, aggregated to mediaError
+        int retries; long lastReviveAt;
         MediaDecoder(Context c,MediaSpec s){ctx=c;spec=s;}
-        void start(){ run=true; thread=new Thread(this::loop,"ocb-media"); thread.start(); }
-        void stop(){ run=false; if(thread!=null) thread.interrupt(); }
+        void start(){ run=true; alive=true; startedAt=System.currentTimeMillis();
+            lastFrameAt=startedAt;
+            thread=new Thread(this::loop,"ocb-media"); thread.start(); }
+        void stop(){ run=false; alive=false;
+            if(thread!=null) thread.interrupt(); }
         // FRAME stereo frames as interleaved ints, zero-padded on underrun.
         // Always drains (even when muted) so unmuting is not stale.
         int[] nextFrames(int frames){
@@ -856,8 +1005,23 @@ public class Recorder {
             boolean first=true;
             while(run){
                 MediaExtractor ex=new MediaExtractor(); MediaCodec codec=null;
+                ParcelFileDescriptor pfd=null;
                 try{
-                    ex.setDataSource(ctx,spec.uri,null);
+                    // 0.25: open via file descriptor first (robust for
+                    // SAF/content uris), then context uri, then path.
+                    try{
+                        pfd=ctx.getContentResolver()
+                            .openFileDescriptor(spec.uri,"r");
+                        if(pfd!=null) ex.setDataSource(pfd.getFileDescriptor());
+                        else ex.setDataSource(ctx,spec.uri,null);
+                    }catch(Exception e1){
+                        try{ ex.setDataSource(ctx,spec.uri,null); }
+                        catch(Exception e2){
+                            String path=spec.uri.getPath();
+                            if(path==null) throw e2;
+                            ex.setDataSource(path);
+                        }
+                    }
                     int track=-1; MediaFormat fmt=null;
                     for(int i=0;i<ex.getTrackCount();i++){
                         MediaFormat f=ex.getTrackFormat(i);
@@ -865,8 +1029,12 @@ public class Recorder {
                         if(mime!=null&&mime.startsWith("audio/")){track=i;fmt=f;break;}
                     }
                     if(track<0){
-                        if(mediaError==null)
-                            mediaError="No audio track in "+spec.label;
+                        // Silent video layer (montage) = expected, log
+                        // only. A music layer with no audio is an error.
+                        if(spec.isVideo) Log.i(TAG,"no audio track in video "+spec.label);
+                        else error="No audio track in "+spec.label;
+                        refreshMediaError();
+                        alive=false; finishedNormally=true;
                         return;
                     }
                     ex.selectTrack(track);
@@ -879,8 +1047,31 @@ public class Recorder {
                     int[] pcmEnc={AudioFormat.ENCODING_PCM_16BIT};
                     try{ fmt.setInteger(MediaFormat.KEY_PCM_ENCODING,
                         AudioFormat.ENCODING_PCM_16BIT); }catch(Exception ignored){}
-                    codec=MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME));
-                    codec.configure(fmt,null,null,0); codec.start();
+                    // 0.27: some decoders reject KEY_PCM_ENCODING or
+                    // the extractor format as-is; fall back stepwise
+                    // instead of dying (music silently missing).
+                    try{
+                        codec=MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME));
+                        codec.configure(fmt,null,null,0); codec.start();
+                    }catch(Exception codecErr){
+                        Log.w(TAG,"decoder configure failed, retrying plain "+spec.label,codecErr);
+                        try{ if(codec!=null) codec.release(); }catch(Exception ignored){}
+                        codec=null;
+                        MediaFormat plain=new MediaFormat();
+                        plain.setString(MediaFormat.KEY_MIME,fmt.getString(MediaFormat.KEY_MIME));
+                        plain.setInteger(MediaFormat.KEY_SAMPLE_RATE,rate[0]);
+                        plain.setInteger(MediaFormat.KEY_CHANNEL_COUNT,channels[0]);
+                        if(fmt.containsKey("csd-0"))
+                            plain.setByteBuffer("csd-0",fmt.getByteBuffer("csd-0"));
+                        if(fmt.containsKey("csd-1"))
+                            plain.setByteBuffer("csd-1",fmt.getByteBuffer("csd-1"));
+                        String decName=null;
+                        try{ decName=new MediaCodecList(MediaCodecList.REGULAR_CODECS)
+                            .findDecoderForFormat(plain); }catch(Exception ignored){}
+                        codec=decName!=null?MediaCodec.createByCodecName(decName)
+                            :MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME));
+                        codec.configure(plain,null,null,0); codec.start();
+                    }
                     MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
                     boolean inputDone=false,outputDone=false;
                     double resamplePos=0;
@@ -913,6 +1104,8 @@ public class Recorder {
                         }else if(out>=0){
                             ByteBuffer b=codec.getOutputBuffer(out);
                             if(b!=null&&info.size>0){
+                                framesDecoded++; lastFrameAt=System.currentTimeMillis();
+                                if(error!=null){ error=null; refreshMediaError(); }
                                 b.position(info.offset); b.limit(info.offset+info.size);
                                 int ch=Math.max(1,channels[0]);
                                 if(pcmEnc[0]==AudioFormat.ENCODING_PCM_FLOAT){
@@ -961,14 +1154,16 @@ public class Recorder {
                     }
                 }catch(Exception e){
                     Log.e(TAG,"media decode failed "+spec.label,e);
-                    if(run&&mediaError==null)
-                        mediaError="Could not decode audio from "+spec.label;
+                    if(run){ error="Could not decode audio from "+spec.label;
+                        refreshMediaError(); }
+                    alive=false;
                     return;
                 }finally{
                     try{if(codec!=null){codec.stop();codec.release();}}catch(Exception ignored){}
                     try{ex.release();}catch(Exception ignored){}
+                    try{if(pfd!=null)pfd.close();}catch(Exception ignored){}
                 }
-                if(!spec.loop) return;
+                if(!spec.loop){ alive=false; finishedNormally=true; return; }
             }
         }
     }

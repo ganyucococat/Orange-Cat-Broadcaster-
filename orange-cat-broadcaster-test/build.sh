@@ -1,0 +1,50 @@
+#!/bin/bash
+# OrangeCatPng manual build (no Gradle): aapt2 -> javac -> d8 -> zipalign -> apksigner
+set -euo pipefail
+cd "$(dirname "$0")"
+export JAVA_HOME="$PWD/toolchain/jdk-17.0.21.1+2"
+export PATH="$JAVA_HOME/bin:$PATH"
+SDK="$PWD/toolchain/android-sdk"
+BT="$SDK/build-tools/34.0.0"
+ANDROID_JAR="$SDK/platforms/android-34/android.jar"
+OUT="$PWD/build"
+rm -rf "$OUT"
+mkdir -p "$OUT/classes" "$OUT/dex"
+
+# launcher icon: Cat's app icon (icon.png, 1000x1000) at all densities.
+# Falls back to the committed res/mipmap-* icons if PIL is unavailable.
+python3 - <<'PYEOF' || true
+from PIL import Image
+import pathlib
+im = Image.open("icon.png").convert("RGBA")
+for name, size in [("mdpi",48),("hdpi",72),("xhdpi",96),("xxhdpi",144),("xxxhdpi",192)]:
+    d = pathlib.Path("app/res") / f"mipmap-{name}"
+    d.mkdir(parents=True, exist_ok=True)
+    im.resize((size, size), Image.LANCZOS).save(d / "ic_launcher.png")
+PYEOF
+
+"$BT/aapt2" compile --dir app/res -o "$OUT/res.zip"
+"$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$ANDROID_JAR" \
+  --manifest app/AndroidManifest.xml "$OUT/res.zip" \
+  --java "$OUT/gen" --min-sdk-version 29 --target-sdk-version 34
+
+find app/src "$OUT/gen" -name '*.java' > "$OUT/sources.txt"
+javac -encoding UTF-8 -source 17 -target 17 -classpath "$ANDROID_JAR" \
+  -d "$OUT/classes" @"$OUT/sources.txt"
+
+"$BT/d8" --lib "$ANDROID_JAR" --min-api 29 --output "$OUT/dex" \
+  $(find "$OUT/classes" -name '*.class')
+
+cd "$OUT/dex" && zip -q ../unsigned.apk classes.dex && cd ../..
+"$BT/zipalign" -f 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
+
+if [ ! -f toolchain/debug.keystore ]; then
+  keytool -genkeypair -keystore toolchain/debug.keystore -storepass android \
+    -keypass android -alias orangecatpng -keyalg RSA -keysize 2048 \
+    -validity 10000 -dname "CN=OrangeCatPng" >/dev/null 2>&1
+fi
+"$BT/apksigner" sign --ks toolchain/debug.keystore --ks-pass pass:android \
+  --key-pass pass:android --out Orange-Cat-Broadcaster-Test-0.29Test.apk "$OUT/aligned.apk"
+"$BT/apksigner" verify --print-certs Orange-Cat-Broadcaster-Test-0.29Test.apk | head -2 || true
+"$BT/aapt2" dump badging Orange-Cat-Broadcaster-Test-0.29Test.apk | head -3 || true
+ls -la Orange-Cat-Broadcaster-Test-0.29Test.apk
